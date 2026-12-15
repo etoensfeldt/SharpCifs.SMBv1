@@ -548,7 +548,7 @@ namespace SharpCifs.Smb
                     }
                     while (state != 0);
                 }
-                catch (SmbException se)
+                catch (Exception)
                 {
                     Logoff(true);
                     ConnectionState = 0;
@@ -574,7 +574,13 @@ namespace SharpCifs.Smb
                 // disconnecting
                 NetbiosName = null;
 
-                foreach (SmbTree t in Trees)
+                // GetSmbTree() adds trees under the lock of the session only.
+                object[] trees;
+                lock (this)
+                {
+                    trees = Trees.ToArray();
+                }
+                foreach (SmbTree t in trees)
                 {
                     t.TreeDisconnect(inError);
                 }

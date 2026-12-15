@@ -104,6 +104,35 @@ namespace TestSharpCifs
             Assert.IsTrue(server.Connections <= 4, $"{server.Connections} connections for 10 attempts within 6 s.");
         }
 
+        [TestMethod]
+        public void AFailedAttemptClosesItsConnection()
+        {
+            Config.SetProperty("jcifs.smb.client.responseTimeout", "300");
+            Config.SetProperty("jcifs.smb.client.soTimeout", "1000");
+            SmbFile.Initialize();
+            using var server = new FakeServer(closeAtOnce: false);
+
+            Assert.IsTrue(LogonTo(server).Wait(TimeSpan.FromSeconds(10)));
+
+            Assert.IsTrue(SpinWait.SpinUntil(server.AllClosedByClient, TimeSpan.FromSeconds(10)), "The connection stayed open.");
+        }
+
+        [TestMethod]
+        public void ARejectedNetBiosSessionDoesNotBlockLaterAttempts()
+        {
+            using var server = new FakeServer(IPAddress.Parse("127.0.0.5"), 139, NetBiosNameNotPresent);
+
+            for (int i = 1; i <= 3; i++)
+            {
+                var logon = new LogonAttempt(IPAddress.Parse("127.0.0.5"), 139);
+                Assert.IsTrue(logon.Wait(TimeSpan.FromSeconds(20)), $"Attempt {i} never returned.");
+                Assert.IsInstanceOfType(logon.Error, typeof(SmbException));
+                SmbSession.ClearCachedConnections(new UniAddress(IPAddress.Parse("127.0.0.5")));
+            }
+        }
+
+        private static readonly byte[] NetBiosNameNotPresent = { 0x83, 0, 0, 1, 0x82 };
+
         private static LogonAttempt LogonTo(FakeServer server) => new LogonAttempt(IPAddress.Loopback, server.Port);
 
         private sealed class LogonAttempt
@@ -136,12 +165,26 @@ namespace TestSharpCifs
         /// <summary>Accepts connections and never answers.</summary>
         private sealed class FakeServer : IDisposable
         {
-            private readonly TcpListener _listener = new TcpListener(IPAddress.Loopback, 0);
+            private readonly TcpListener _listener;
             private readonly List<Socket> _clients = new List<Socket>();
 
             public FakeServer(bool closeAtOnce)
+                : this(IPAddress.Loopback, 0, closeAtOnce ? Array.Empty<byte>() : null)
             {
-                _listener.Start();
+            }
+
+            /// <param name="answer">Sent before the connection is closed, null to keep it open without an answer.</param>
+            public FakeServer(IPAddress address, int port, byte[] answer)
+            {
+                _listener = new TcpListener(address, port);
+                try
+                {
+                    _listener.Start();
+                }
+                catch (SocketException e)
+                {
+                    Assert.Inconclusive($"{address}:{port} cannot be used here: {e.Message}");
+                }
                 Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 new Thread(() =>
                 {
@@ -155,8 +198,13 @@ namespace TestSharpCifs
                                 _clients.Add(client);
                                 Connections = _clients.Count;
                             }
-                            if (closeAtOnce)
+                            if (answer != null)
                             {
+                                if (answer.Length > 0)
+                                {
+                                    client.Receive(new byte[1024]);
+                                    client.Send(answer);
+                                }
                                 client.Dispose();
                             }
                         }
@@ -172,6 +220,27 @@ namespace TestSharpCifs
             public int Port { get; }
 
             public volatile int Connections;
+
+            public bool AllClosedByClient()
+            {
+                lock (_clients)
+                {
+                    return _clients.Count > 0 && _clients.TrueForAll(IsClosedByClient);
+                }
+            }
+
+            private static bool IsClosedByClient(Socket client)
+            {
+                try
+                {
+                    var buffer = new byte[1024];
+                    return client.Poll(0, SelectMode.SelectRead) && client.Receive(buffer) == 0;
+                }
+                catch (SocketException)
+                {
+                    return true;
+                }
+            }
 
             public void Dispose()
             {

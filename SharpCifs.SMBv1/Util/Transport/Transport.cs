@@ -67,6 +67,8 @@ namespace SharpCifs.Util.Transport
 
         internal volatile int State;
 
+        private bool _disconnecting;
+
         internal string Name = "Transport" + Id++;
 
         internal Thread Thread;
@@ -95,6 +97,7 @@ namespace SharpCifs.Util.Transport
         {
             lock (this)
             {
+                Thread connection = Thread;
                 MakeKey(request);
                 response.IsReceived = false;
                 try
@@ -105,6 +108,11 @@ namespace SharpCifs.Util.Transport
                     while (!response.IsReceived)
                     {
                         Runtime.Wait(this, timeout);
+                        if (Thread != connection && !response.IsReceived)
+                        {
+                            throw new TransportException(
+                                Name + " disconnected while waiting for response to " + request);
+                        }
                         timeout = response.Expiration - Runtime.CurrentTimeMillis();
                         if (timeout <= 0)
                         {
@@ -121,7 +129,11 @@ namespace SharpCifs.Util.Transport
                     }
                     try
                     {
-                        Disconnect(true);
+                        // Not the connection that another thread has established since.
+                        if (Thread == connection)
+                        {
+                            Disconnect(true);
+                        }
                     }
                     catch (IOException ioe2)
                     {
@@ -225,6 +237,11 @@ namespace SharpCifs.Util.Transport
         {
             lock (this)
             {
+                // The goodbye messages of a disconnect must not bring the connection back.
+                if (_disconnecting && State != 3)
+                {
+                    throw new TransportException("Connection closed");
+                }
                 try
                 {
                     switch (State)
@@ -347,12 +364,15 @@ namespace SharpCifs.Util.Transport
                             {
                                 return;
                             }
+                            bool nested = _disconnecting;
+                            _disconnecting = true;
                             try
                             {
                                 DoDisconnect(hard || State == 2);
                             }
                             finally
                             {
+                                _disconnecting = nested;
                                 Reset();
                             }
                             break;
@@ -373,6 +393,8 @@ namespace SharpCifs.Util.Transport
             Thread?.Dispose();
             Thread = null;
             State = 0;
+            // Whoever waits for a response on this connection will not get it any more.
+            Runtime.NotifyAll(this);
         }
 
         public virtual void Run()

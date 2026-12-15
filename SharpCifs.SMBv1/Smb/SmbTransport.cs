@@ -129,15 +129,38 @@ namespace SharpCifs.Smb
             // Outside the locks: a disconnect can wait for a request in progress.
             foreach (var transport in dropped)
             {
-                try { transport.Disconnect(true); }
+                try { transport.DisconnectDropped(force); }
                 catch (Exception) { }
+            }
+        }
+
+        private void DisconnectDropped(bool force)
+        {
+            if (State == 1)
+            {
+                return;
+            }
+            lock (this)
+            {
+                // Another thread may have reconnected it in the meantime.
+                if (force || IsDead())
+                {
+                    Disconnect(true);
+                }
             }
         }
 
         private bool IsDead()
         {
-            SocketEx socket = Socket;
-            return State != 1 && (socket == null || !socket.Connected);
+            try
+            {
+                SocketEx socket = Socket;
+                return State != 1 && (socket == null || !socket.Connected);
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
+            }
         }
 
 
@@ -429,12 +452,6 @@ namespace SharpCifs.Smb
         {
             lock (Sbuf)
             {
-                // Connect() gave up while this attempt waited for the previous one.
-                if (Thread.CurrentThread().IsCanceled)
-                {
-                    throw new IOException("Connection attempt canceled");
-                }
-
                 if (port == 139)
                 {
                     Ssn139();
@@ -518,9 +535,9 @@ namespace SharpCifs.Smb
                     local = (IPEndPoint)this.Socket?.LocalEndPoint;
                     remote = (IPEndPoint)this.Socket?.RemoteEndPoint;
                 }
-                catch (SocketException)
+                catch (Exception e) when (e is SocketException || e is ObjectDisposedException)
                 {
-
+                    // The socket is gone, the message does without its end points.
                 }
 
                 // IO Exception
@@ -530,6 +547,42 @@ namespace SharpCifs.Smb
 
         /// <exception cref="System.IO.IOException"></exception>
         protected internal override void DoConnect()
+        {
+            // One attempt at a time: one that Connect() has given up on can still be running.
+            lock (Sbuf)
+            {
+                ThrowIfCanceled();
+                try
+                {
+                    CloseSocket();
+                    Establish();
+                    ThrowIfCanceled();
+                }
+                catch (Exception)
+                {
+                    CloseSocket();
+                    throw;
+                }
+            }
+        }
+
+        private static void ThrowIfCanceled()
+        {
+            if (Thread.CurrentThread().IsCanceled)
+            {
+                throw new IOException("Connection attempt canceled");
+            }
+        }
+
+        private void CloseSocket()
+        {
+            SocketEx socket = Socket;
+            Socket = null;
+            socket?.Dispose();
+        }
+
+        /// <exception cref="System.IO.IOException"></exception>
+        private void Establish()
         {
             SmbComNegotiateResponse resp = new SmbComNegotiateResponse(Server);
             if (RequestedPort != -1 && RequestedPort != SmbConstants.DefaultPort && RequestedPort != 139)
@@ -545,11 +598,9 @@ namespace SharpCifs.Smb
                 Port = (Port == -1 || Port == SmbConstants.DefaultPort)
                             ? 139
                             : SmbConstants.DefaultPort;
-                // Connect() has already given up, the next attempt starts with the other port.
-                if (Thread.CurrentThread().IsCanceled)
-                {
-                    throw;
-                }
+                // After a timeout Connect() has given up: the next attempt starts with the other port.
+                ThrowIfCanceled();
+                CloseSocket();
                 Negotiate(Port, resp);
             }
             if (resp.DialectIndex > 10)
@@ -625,9 +676,8 @@ namespace SharpCifs.Smb
             }
             finally
             {
-                Socket?.Dispose();
+                CloseSocket();
                 Digest = null;
-                Socket = null;
                 TconHostName = null;
             }
 
@@ -921,6 +971,7 @@ namespace SharpCifs.Smb
                         }
                         lock (this)
                         {
+                            Thread connection = Thread;
                             response.Received = false;
                             resp.IsReceived = false;
                             try
@@ -936,6 +987,11 @@ namespace SharpCifs.Smb
                                 while (resp.MoveNext())
                                 {
                                     Runtime.Wait(this, timeout);
+                                    if (Thread != connection && resp.MoveNext())
+                                    {
+                                        throw new TransportException(
+                                            this + " disconnected while waiting for response to " + req);
+                                    }
                                     timeout = resp.Expiration - Runtime.CurrentTimeMillis();
                                     if (timeout <= 0)
                                     {

@@ -205,12 +205,16 @@ namespace SharpCifs.Smb
                     TreeNum = _treeConnCounter++;
                     ConnectionState = 2;
                 }
-                catch (SmbException se)
+                catch (Exception)
                 {
-                    // connected
+                    // Every exception: a tree left in state 1 blocks all later callers for good.
                     TreeDisconnect(true);
                     ConnectionState = 0;
                     throw;
+                }
+                finally
+                {
+                    Runtime.NotifyAll(Session.transport);
                 }
             }
         }
