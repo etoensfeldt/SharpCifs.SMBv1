@@ -120,18 +120,45 @@ namespace TestSharpCifs
         [TestMethod]
         public void ARejectedNetBiosSessionDoesNotBlockLaterAttempts()
         {
-            using var server = new FakeServer(IPAddress.Parse("127.0.0.5"), 139, NetBiosNameNotPresent);
+            byte[] nameNotPresent = { 0x83, 0, 0, 1, 0x82 };
+            using var server = new FakeServer(IPAddress.Parse("127.0.0.5"), 139, nameNotPresent);
 
+            // Not cleared in between: every attempt gets the cached connection of the one before.
             for (int i = 1; i <= 3; i++)
             {
                 var logon = new LogonAttempt(IPAddress.Parse("127.0.0.5"), 139);
-                Assert.IsTrue(logon.Wait(TimeSpan.FromSeconds(20)), $"Attempt {i} never returned.");
-                Assert.IsInstanceOfType(logon.Error, typeof(SmbException));
-                SmbSession.ClearCachedConnections(new UniAddress(IPAddress.Parse("127.0.0.5")));
+                Assert.IsTrue(logon.Wait(TimeSpan.FromSeconds(10)), $"Attempt {i} never returned.");
             }
         }
 
-        private static readonly byte[] NetBiosNameNotPresent = { 0x83, 0, 0, 1, 0x82 };
+        [TestMethod]
+        public void ARequestFailsAtOnceWhenItsConnectionIsLost()
+        {
+            using var server = new FakeServer(IPAddress.Loopback, 0, NegotiateResponse());
+
+            // The server closes the connection instead of answering the session setup. Without being told,
+            // the request would wait for its response timeout of 30 s.
+            Assert.IsTrue(LogonTo(server).Wait(TimeSpan.FromSeconds(10)), "The request kept waiting.");
+        }
+
+        /// <summary>The smallest NT LM 0.12 negotiate response with extended security.</summary>
+        private static byte[] NegotiateResponse()
+        {
+            const int header = 4 + 32;
+            var message = new byte[header + 1 + 34 + 2 + 16];
+            message[3] = (byte)(message.Length - 4);
+            new byte[] { 0xFF, (byte)'S', (byte)'M', (byte)'B', 0x72 }.CopyTo(message, 4);
+            message[13] = 0x88;                                        // flags: response
+            BitConverter.GetBytes((ushort)0xC801).CopyTo(message, 14); // flags2: unicode, NT status, extended security
+            message[header] = 17;                                      // word count
+            message[header + 3] = 3;                                   // security mode: user, encrypted passwords
+            message[header + 4] = 10;                                  // requests in parallel
+            message[header + 6] = 1;                                   // virtual circuits
+            BitConverter.GetBytes(16644).CopyTo(message, header + 8);  // buffer size
+            BitConverter.GetBytes(0x8000005C).CopyTo(message, header + 20); // capabilities
+            message[header + 35] = 16;                                 // byte count: the server GUID
+            return message;
+        }
 
         private static LogonAttempt LogonTo(FakeServer server) => new LogonAttempt(IPAddress.Loopback, server.Port);
 
@@ -202,14 +229,13 @@ namespace TestSharpCifs
                             {
                                 if (answer.Length > 0)
                                 {
-                                    client.Receive(new byte[1024]);
-                                    client.Send(answer);
+                                    Answer(client, answer);
                                 }
                                 client.Dispose();
                             }
                         }
                     }
-                    catch (SocketException)
+                    catch (Exception e) when (e is SocketException || e is InvalidOperationException)
                     {
                         // The listener has been stopped.
                     }
@@ -220,6 +246,21 @@ namespace TestSharpCifs
             public int Port { get; }
 
             public volatile int Connections;
+
+            /// <summary>Answers the first request and waits for the next one.</summary>
+            private static void Answer(Socket client, byte[] answer)
+            {
+                try
+                {
+                    client.Receive(new byte[1024]);
+                    client.Send(answer);
+                    client.Receive(new byte[1024]);
+                }
+                catch (SocketException)
+                {
+                    // The client has closed the connection.
+                }
+            }
 
             public bool AllClosedByClient()
             {

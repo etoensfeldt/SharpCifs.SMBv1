@@ -541,7 +541,7 @@ namespace SharpCifs.Smb
                 }
 
                 // IO Exception
-                throw new SmbException($"Failed to connect, {Address}  [ {local?.Address}:{local?.Port} --> {remote?.Address}:{remote?.Port} ]", te);
+                throw new SmbException($"Failed to connect, {Address} port {Port}  [ {local?.Address}:{local?.Port} --> {remote?.Address}:{remote?.Port} ]", te);
             }
         }
 

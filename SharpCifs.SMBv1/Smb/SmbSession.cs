@@ -501,6 +501,7 @@ namespace SharpCifs.Smb
                                         }
                                         request.Uid = Uid;
                                         Uid = 0;
+                                        Thread connection = transport.Thread;
                                         try
                                         {
                                             transport.Send(request, response);
@@ -514,7 +515,11 @@ namespace SharpCifs.Smb
                                             ex = se;
                                             try
                                             {
-                                                transport.Disconnect(true);
+                                                // Not the connection that another session has established since.
+                                                if (transport.Thread == connection)
+                                                {
+                                                    transport.Disconnect(true);
+                                                }
                                             }
                                             catch (Exception)
                                             {
