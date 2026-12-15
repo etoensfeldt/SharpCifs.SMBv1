@@ -202,6 +202,17 @@ namespace SharpCifs.Smb
             SmbTransport.ClearCachedConnections();
         }
 
+        /// <summary>
+        /// Drop the cached connections to one server that are no longer alive.
+        /// </summary>
+        /// <remarks>
+        /// Alias of SmbTransport.ClearCachedConnections
+        /// </remarks>
+        public static void ClearCachedConnections(UniAddress address)
+        {
+            SmbTransport.ClearCachedConnections(address);
+        }
+
 
         internal int ConnectionState;
 

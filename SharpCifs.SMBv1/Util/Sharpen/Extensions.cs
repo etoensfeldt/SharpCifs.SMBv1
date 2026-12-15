@@ -647,9 +647,7 @@ namespace SharpCifs.Util.Sharpen
             try
             {
                 //get v4-address only
-                return System.Net.Dns.GetHostEntryAsync(host)
-                                     .GetAwaiter()
-                                     .GetResult()
+                return System.Net.Dns.GetHostEntry(host)
                                      .AddressList
                                      .Where(addr => addr.AddressFamily == AddressFamily.InterNetwork)
                                      .ToArray();

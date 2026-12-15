@@ -15,9 +15,10 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading;
 
 namespace SharpCifs.Util.Sharpen
 {
@@ -60,54 +61,44 @@ namespace SharpCifs.Util.Sharpen
         {
         }
 
+        // Connect, Receive and Send block only the calling thread. The completions of the asynchronous
+        // socket API run on the thread pool: once the callers occupy the pool, they never arrive.
         public void Connect(IPEndPoint endPoint, int timeOut)
         {
-            using (var evt = new ManualResetEventSlim(false))
+            try
             {
-                using (var args = new SocketAsyncEventArgs
+                Blocking = false;
+                try
                 {
-                    RemoteEndPoint = endPoint
-                })
+                    Connect(endPoint);
+                }
+                catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock
+                                                || e.SocketErrorCode == SocketError.InProgress
+                                                || e.SocketErrorCode == SocketError.IOPending)
                 {
-                    var isEvtSetted = false;
+                    var connected = new List<Socket> { this };
+                    var failed = new List<Socket> { this };
+                    Select(null, connected, failed, ToMicroseconds(timeOut));
 
-                    args.Completed += delegate
+                    if (connected.Count == 0
+                        || (int)GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error) != 0)
                     {
-                        if (!isEvtSetted)
-                        {
-                            evt.Set();
-                            isEvtSetted = true;
-                        }
-                    };
-
-                    if (ConnectAsync(args))
-                    {
-                        //asynchronous action.
-                        if (!evt.Wait(timeOut))
-                        {
-                            CancelConnectAsync(args);
-                            throw new ConnectException("Can't connect to end point.");
-                        }
-
-                        if (args.SocketError != SocketError.Success)
-                        {
-                            throw new ConnectException("Can't connect to end point.");
-                        }
-                    }
-                    else
-                    {
-                        //synchronous action, and it completed.
-                        //evt.Completed event not be raised.
-                        //https://docs.microsoft.com/ja-jp/dotnet/api/system.net.sockets.socket.connectasync?view=netcore-1.1#System_Net_Sockets_Socket_ConnectAsync_System_Net_Sockets_SocketAsyncEventArgs_
-                    }
-
-                    if (!isEvtSetted)
-                    {
-                        evt.Set();
-                        isEvtSetted = true;
+                        throw new ConnectException("Can't connect to end point.");
                     }
                 }
+                Blocking = true;
             }
+            catch (SocketException)
+            {
+                throw new ConnectException("Can't connect to end point.");
+            }
+        }
+
+        private static int ToMicroseconds(int milliseconds)
+        {
+            return milliseconds > 0
+                ? (int)Math.Min(milliseconds * 1000L, int.MaxValue)
+                : -1;
         }
 
         public void Bind2(EndPoint ep)
@@ -121,93 +112,40 @@ namespace SharpCifs.Util.Sharpen
 
         public int Receive(byte[] buffer, int offset, int count)
         {
-            using (var evt = new ManualResetEventSlim(false))
+            try
             {
-                using (var args = new SocketAsyncEventArgs
+                if (!Poll(ToMicroseconds(_soTimeOut), SelectMode.SelectRead))
                 {
-                    UserToken = this
-                })
-                {
-                    var isEvtSetted = false;
-
-                    args.SetBuffer(buffer, offset, count);
-
-                    args.Completed += delegate
-                    {
-                        if (!isEvtSetted)
-                        {
-                            evt.Set();
-                            isEvtSetted = true;
-                        }
-                    };
-
-                    if (ReceiveAsync(args))
-                    {
-                        //asynchronous action.
-                        if (!evt.Wait(_soTimeOut))
-                            throw new TimeoutException("No data received.");
-                    }
-                    else
-                    {
-                        //synchronous action, and it completed.
-                        //evt.Completed event not be raised.
-                        //https://docs.microsoft.com/ja-jp/dotnet/api/system.net.sockets.socket.receiveasync?view=netcore-1.1#System_Net_Sockets_Socket_ReceiveAsync_System_Net_Sockets_SocketAsyncEventArgs_
-                    }
-
-                    if (!isEvtSetted)
-                    {
-                        evt.Set();
-                        isEvtSetted = true;
-                    }
-
-                    return args.BytesTransferred;
+                    throw new TimeoutException("No data received.");
                 }
+                return Receive(buffer, offset, count, SocketFlags.None);
+            }
+            catch (SocketException e)
+            {
+                throw new IOException("Connection lost while receiving: " + e.Message, e);
             }
         }
 
         public void Send(byte[] buffer, int offset, int length, EndPoint destination = null)
         {
-            using (var evt = new ManualResetEventSlim(false))
+            try
             {
-                using (SocketAsyncEventArgs args = new SocketAsyncEventArgs
+                SendTimeout = _soTimeOut;
+                if (destination != null)
                 {
-                    UserToken = this
-                })
-                {
-                    var isEvtSetted = false;
-
-                    args.SetBuffer(buffer, offset, length);
-
-                    args.Completed += delegate
-                    {
-                        if (!isEvtSetted)
-                        {
-                            evt.Set();
-                            isEvtSetted = true;
-                        }
-                    };
-
-                    args.RemoteEndPoint = destination ?? RemoteEndPoint;
-
-                    if (SendToAsync(args))
-                    {
-                        //asynchronous action.
-                        if (!evt.Wait(_soTimeOut))
-                            throw new TimeoutException("No data sent.");
-                    }
-                    else
-                    {
-                        //synchronous action, and it completed.
-                        //evt.Completed event not be raised.
-                        //https://docs.microsoft.com/ja-jp/dotnet/api/system.net.sockets.socket.sendasync?view=netcore-1.1#System_Net_Sockets_Socket_SendAsync_System_Net_Sockets_SocketAsyncEventArgs_
-                    }
-
-                    if (!isEvtSetted)
-                    {
-                        evt.Set();
-                        isEvtSetted = true;
-                    }
+                    SendTo(buffer, offset, length, SocketFlags.None, destination);
+                    return;
                 }
+
+                int sent = 0;
+                while (sent < length)
+                {
+                    sent += Send(buffer, offset + sent, length - sent, SocketFlags.None);
+                }
+            }
+            catch (SocketException e)
+            {
+                throw new IOException("Connection lost while sending: " + e.Message, e);
             }
         }
 

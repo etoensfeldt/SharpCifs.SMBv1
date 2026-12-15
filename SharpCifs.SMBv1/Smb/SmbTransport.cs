@@ -29,7 +29,8 @@ namespace SharpCifs.Smb
 {
     public class SmbTransport : Transport
     {
-        internal static readonly byte[] Buf = new byte[0xFFFF];
+        // Not static: a server that stops in the middle of a message must not block the others.
+        internal readonly byte[] Buf = new byte[0xFFFF];
 
         internal static readonly SmbComNegotiate NegotiateRequest = new SmbComNegotiate();
 
@@ -88,85 +89,55 @@ namespace SharpCifs.Smb
 
 
         /// <summary>
-        /// Clear All Cached Transport-Connections
+        /// Drop all cached connections that are no longer alive.
         /// </summary>
+        /// <param name="force">Drop the connections that are alive as well.</param>
         public static void ClearCachedConnections(bool force = false)
         {
+            ClearCachedConnections(transport => true, force);
+        }
+
+        /// <summary>
+        /// Drop the cached connections to one server that are no longer alive.
+        /// Connections to other servers stay untouched.
+        /// </summary>
+        /// <param name="address">The server.</param>
+        /// <param name="force">Drop the connections that are alive as well.</param>
+        public static void ClearCachedConnections(UniAddress address, bool force = false)
+        {
+            // Not Equals(): the same server can be cached by IP address and by NetBIOS address.
+            string hostAddress = address.GetHostAddress();
+            ClearCachedConnections(transport => transport.Address.GetHostAddress() == hostAddress, force);
+        }
+
+        private static void ClearCachedConnections(Func<SmbTransport, bool> filter, bool force)
+        {
+            SmbTransport[] dropped;
             lock (typeof(SmbTransport))
             lock (SmbConstants.Connections)
             {
-                var failedTransport = new List<SmbTransport>();
-
-                foreach (var transport in SmbConstants.Connections.ToArray())
+                dropped = SmbConstants.Connections
+                                      .Where(transport => filter(transport)
+                                                          && (force || transport.IsDead()))
+                                      .ToArray();
+                foreach (var transport in dropped)
                 {
-                    //強制破棄フラグONのとき、接続状態がどうであれ破棄する。
-                    if (force)
-                    {
-                        SmbConstants.Connections.Remove(transport);
-
-                        try { transport?.Disconnect(true); }
-                        catch (Exception) { }
-
-                        continue;
-                    }
-
-                    //即座に異常と分かるTransportは接続試行せず破棄対象にする。
-                    if (transport == null
-                        || transport.Socket == null
-                        || !transport.Socket.Connected)
-                    {
-                        SmbConstants.Connections.Remove(transport);
-
-                        try { transport?.Disconnect(true); }
-                        catch (Exception) { }
-
-                        continue;
-                    }
-
-
-                    //現在の接続状態を検証する。
-                    //https://msdn.microsoft.com/ja-jp/library/system.net.sockets.socket.connected(v=vs.110).aspx
-                    var isSocketBlocking = transport.Socket.Blocking;
-                    var isConnected = false;
-                    try
-                    {
-                        var tmpBytes = new byte[1];
-                        transport.Socket.Blocking = false;
-                        transport.Socket.Send(tmpBytes, 0, 0);
-                        isConnected = true;
-                    }
-                    catch (SocketException e)
-                    {
-                        if (e.SocketErrorCode == SocketError.WouldBlock)
-                        {
-                            //現在も接続中
-                            isConnected = true;
-                        }
-                        else
-                        {
-                            //切断されている
-                            isConnected = false;
-                        }
-                    }
-                    catch (Exception)
-                    {
-                        //切断されている
-                        isConnected = false;
-                    }
-                    finally
-                    {
-                        transport.Socket.Blocking = isSocketBlocking;
-                    }
-
-                    if (!isConnected)
-                    {
-                        SmbConstants.Connections.Remove(transport);
-
-                        try { transport?.Disconnect(true); }
-                        catch (Exception) { }
-                    }
+                    SmbConstants.Connections.Remove(transport);
                 }
             }
+
+            // Outside the locks: a disconnect can wait for a request in progress.
+            foreach (var transport in dropped)
+            {
+                try { transport.Disconnect(true); }
+                catch (Exception) { }
+            }
+        }
+
+        private bool IsDead()
+        {
+            SocketEx socket = Socket;
+            return State != 1 && (socket == null || !socket.Connected);
         }
 
 
@@ -226,7 +197,10 @@ namespace SharpCifs.Smb
 
         internal SocketEx Socket;
 
+        // The port in use: falls back from 445 to 139 and vice versa, from any other port to 445.
         internal int Port;
+
+        internal readonly int RequestedPort;
 
         internal int Mid;
 
@@ -272,6 +246,7 @@ namespace SharpCifs.Smb
             Server = new ServerData(this);
             this.Address = address;
             this.Port = port;
+            this.RequestedPort = port;
             this.LocalAddr = localAddr;
             this.LocalPort = localPort;
         }
@@ -329,7 +304,7 @@ namespace SharpCifs.Smb
                         || Runtime.EqualsIgnoreCase(hostName, TconHostName))
                    && address.Equals(this.Address)
                    && (port == -1
-                        || port == this.Port
+                        || port == this.RequestedPort
                         || (port == 445 && this.Port == 139))
                    && (localAddr == this.LocalAddr
                         || (localAddr != null && localAddr.Equals(this.LocalAddr)))
@@ -454,6 +429,12 @@ namespace SharpCifs.Smb
         {
             lock (Sbuf)
             {
+                // Connect() gave up while this attempt waited for the previous one.
+                if (Thread.CurrentThread().IsCanceled)
+                {
+                    throw new IOException("Connection attempt canceled");
+                }
+
                 if (port == 139)
                 {
                     Ssn139();
@@ -551,6 +532,10 @@ namespace SharpCifs.Smb
         protected internal override void DoConnect()
         {
             SmbComNegotiateResponse resp = new SmbComNegotiateResponse(Server);
+            if (RequestedPort != -1 && RequestedPort != SmbConstants.DefaultPort && RequestedPort != 139)
+            {
+                Port = RequestedPort;
+            }
             try
             {
                 Negotiate(Port, resp);
@@ -560,6 +545,11 @@ namespace SharpCifs.Smb
                 Port = (Port == -1 || Port == SmbConstants.DefaultPort)
                             ? 139
                             : SmbConstants.DefaultPort;
+                // Connect() has already given up, the next attempt starts with the other port.
+                if (Thread.CurrentThread().IsCanceled)
+                {
+                    throw;
+                }
                 Negotiate(Port, resp);
             }
             if (resp.DialectIndex > 10)
@@ -619,9 +609,8 @@ namespace SharpCifs.Smb
         {
             try
             {
-                if (Sessions != null)
-                    foreach (var ssn in Sessions)
-                        ssn?.Logoff(hard);
+                foreach (var ssn in Sessions.ToArray())
+                    ssn?.Logoff(hard);
 
                 Out?.Close();
                 In?.Close();
@@ -629,10 +618,14 @@ namespace SharpCifs.Smb
                 //Socket.`Close` method deleted
                 //Socket.Close();
                 Socket?.Shutdown(SocketShutdown.Both);
-                Socket?.Dispose();
+            }
+            catch (SocketException)
+            {
+                // The other side has already closed the connection.
             }
             finally
             {
+                Socket?.Dispose();
                 Digest = null;
                 Socket = null;
                 TconHostName = null;

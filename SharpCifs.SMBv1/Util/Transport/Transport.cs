@@ -65,7 +65,7 @@ namespace SharpCifs.Util.Transport
             return i;
         }
 
-        internal int State;
+        internal volatile int State;
 
         internal string Name = "Transport" + Id++;
 
@@ -143,9 +143,11 @@ namespace SharpCifs.Util.Transport
 
         private void Loop()
         {
-            while (Thread.CurrentThread().Equals(Thread))
+            Thread runThread = Thread.CurrentThread();
+
+            while (runThread.Equals(Thread))
             {
-                if (Thread.IsCanceled)
+                if (runThread.IsCanceled)
                     break;
 
                 try
@@ -158,7 +160,7 @@ namespace SharpCifs.Util.Transport
 
                     lock (this)
                     {
-                        if (Thread.IsCanceled)
+                        if (runThread.IsCanceled)
                             break;
 
                         Response response = (Response)ResponseMap.Get(key);
@@ -174,7 +176,7 @@ namespace SharpCifs.Util.Transport
                         {
                             DoRecv(response);
 
-                            if (Thread.IsCanceled)
+                            if (runThread.IsCanceled)
                                 break;
 
                             response.IsReceived = true;
@@ -195,7 +197,14 @@ namespace SharpCifs.Util.Transport
 
                     try
                     {
-                        Disconnect(hard);
+                        lock (this)
+                        {
+                            // This connection may already have been replaced by a new one.
+                            if (runThread.IsCanceled || !runThread.Equals(Thread))
+                                break;
+
+                            Disconnect(hard);
+                        }
                     }
                     catch (IOException ioe)
                     {
@@ -249,7 +258,7 @@ namespace SharpCifs.Util.Transport
 
                     if (Thread != null)
                     {
-                        Thread.Cancel(true);
+                        Thread.Cancel();
                         Thread.Dispose();
                     }
 
@@ -315,73 +324,15 @@ namespace SharpCifs.Util.Transport
         /// <exception cref="System.IO.IOException"></exception>
         public virtual void Disconnect(bool hard)
         {
-
-            if (hard)
+            // While State is 1, the connection belongs to the thread inside Connect(), which holds the
+            // lock until it is established or has failed.
+            if (State == 1)
             {
-                IOException ioe = null;
-                switch (State)
-                {
-                    case 0:
-                        {
-                            return;
-                        }
-
-                    case 2:
-                        {
-                            hard = true;
-                            goto case 3;
-                        }
-
-                    case 3:
-                        {
-                            if (ResponseMap.Count != 0 && !hard)
-                            {
-                                break;
-                            }
-                            try
-                            {
-                                DoDisconnect(hard);
-                            }
-                            catch (IOException ioe0)
-                            {
-                                ioe = ioe0;
-                            }
-                            goto case 4;
-                        }
-
-                    case 4:
-                        {
-                            Thread?.Cancel();
-                            Thread?.Dispose();
-                            Thread = null;
-                            State = 0;
-                            break;
-                        }
-
-                    default:
-                        {
-                            if (Log.Level >= 1)
-                            {
-                                Log.WriteLine("Invalid state: " + State);
-                            }
-                            Thread?.Cancel();
-                            Thread?.Dispose();
-                            Thread = null;
-                            State = 0;
-                            break;
-                        }
-                }
-                if (ioe != null)
-                {
-                    throw ioe;
-                }
-
                 return;
             }
 
             lock (this)
             {
-                IOException ioe = null;
                 switch (State)
                 {
                     case 0:
@@ -390,55 +341,38 @@ namespace SharpCifs.Util.Transport
                         }
 
                     case 2:
-                        {
-                            hard = true;
-                            goto case 3;
-                        }
-
                     case 3:
                         {
-                            if (ResponseMap.Count != 0 && !hard)
+                            if (State == 3 && ResponseMap.Count != 0 && !hard)
                             {
-                                break;
+                                return;
                             }
                             try
                             {
-                                DoDisconnect(hard);
+                                DoDisconnect(hard || State == 2);
                             }
-                            catch (IOException ioe0)
+                            finally
                             {
-                                ioe = ioe0;
+                                Reset();
                             }
-                            goto case 4;
-                        }
-
-                    case 4:
-                        {
-                            Thread?.Cancel();
-                            Thread?.Dispose();
-                            Thread = null;
-                            State = 0;
                             break;
                         }
 
                     default:
                         {
-                            if (Log.Level >= 1)
-                            {
-                                Log.WriteLine("Invalid state: " + State);
-                            }
-                            Thread?.Cancel();
-                            Thread?.Dispose();
-                            Thread = null;
-                            State = 0;
+                            Reset();
                             break;
                         }
                 }
-                if (ioe != null)
-                {
-                    throw ioe;
-                }
             }
+        }
+
+        private void Reset()
+        {
+            Thread?.Cancel();
+            Thread?.Dispose();
+            Thread = null;
+            State = 0;
         }
 
         public virtual void Run()
