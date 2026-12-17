@@ -2499,8 +2499,11 @@ namespace SharpCifs.Smb
             MsrpcShareEnum rpc;
             DcerpcHandle handle;
             rpc = new MsrpcShareEnum(Url.GetHost());
+            // Without its port, the pipe would use any cached connection to the same address, also one to
+            // another server behind that address.
             handle = DcerpcHandle.GetHandle("ncacn_np:"
                                                 + GetAddress().GetHostAddress()
+                                                + (Url.Port == -1 ? string.Empty : ":" + Url.Port)
                                                 + "[\\PIPE\\srvsvc]",
                                             Auth);
             try
